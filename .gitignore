@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Build output — the bundle is installed by directory link, so `lib/` must
+# exist on disk to run; it is regenerated with the tsc steps in README.md.
+lib/
+
+# Logs
+*.log
+npm-debug.log*
+pnpm-debug.log*
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Packed archives
+*.tgz

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Provider connection throttle",
+    "description": "Lets you choose how many model streams each provider may run at once; streams beyond a provider's limit wait in a FIFO queue instead of opening a new connection."
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "compilerOptions": {
+    "target": "es2024",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "declaration": true,
+    "sourceMap": true,
+    "declarationMap": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "verbatimModuleSyntax": true,
+    "rootDir": "src",
+    "outDir": "lib",
+    "typeRoots": ["/home/lebenoa/Projects/enoa-harness/node_modules/@types"],
+    "types": ["node"],
+    "paths": {
+      "@deepseek-ai/cordis": ["/home/lebenoa/Projects/enoa-harness/apps/cli/node_modules/@deepseek-ai/cordis"],
+      "@deepseek-ai/schemastery": ["/home/lebenoa/Projects/enoa-harness/apps/cli/node_modules/@deepseek-ai/schemastery"],
+      "@deepseek-ai/dsh-llm": ["/home/lebenoa/Projects/enoa-harness/apps/cli/node_modules/@deepseek-ai/dsh-llm"]
+    }
+  },
+  "include": ["src/index.ts"]
+}

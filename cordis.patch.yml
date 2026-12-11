@@ -1,0 +1,4 @@
+- insert:
+    - id: provider-throttle
+      name: '@local/dsh-provider-throttle'
+      config: {}
