@@ -30,16 +30,25 @@ At activation the plugin logs the routes currently registered:
 provider routes (use these ids in limits): deepseek-official, lebenoa, basalt, freeinference
 ```
 
-In the web UI: **Settings → Models → Edit** on a provider and use the **Concurrent connections**
-stepper above the API key section. `0` means unlimited; the **+**/**−** buttons commit
-immediately, typing commits on Enter or blur.
+In the web UI (**Settings → Models**), every provider card gains a
+**Concurrent connections** stepper above the API key section once you
+expand it with **Edit** (`0` means unlimited; **+**/**−** commit
+immediately, typing commits on Enter or blur). The same expanded card
+holds a **When at the limit** policy select and a **Fallback order**
+editor — reorder candidates with **↑/↓**, remove with **✕**, and add
+through the dropdown; **Reset** clears a custom order back to
+registration order. The page footer carries the **Default when other
+providers are at the limit** select for providers without their own
+policy. Every control writes the same volatile config the profile patch
+holds, so it applies to the next request without a restart.
 
 ## What you can do
 
 - Cap how many model streams a provider may run at once — agent steps, session titles, and
   compaction summaries all count toward the same provider's limit.
-- Streams beyond a provider's limit wait in a FIFO queue instead of opening a new connection;
-  cancelling a waiting stream ends the wait without stalling the queue.
+- Streams beyond a provider's limit wait in a FIFO queue — or, with a fallback policy, start on
+  another provider (same model, or any model) instead of waiting; cancelling a waiting stream
+  ends the wait without stalling the queue.
 - Change limits in place from the Models page: no plugin restart, the next request uses the new
   value.
 - Leave providers unconfigured and they stay unlimited — behavior is unchanged until you opt in.

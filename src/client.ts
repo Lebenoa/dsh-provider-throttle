@@ -46,7 +46,7 @@ type RemoteCall<T> =
 
 /** One path-addressed edit against a settings namespace's user section. */
 type SettingsPathOp =
-  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: number | string }
+  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: number | string | readonly string[] }
   | { readonly op: 'unset'; readonly path: readonly string[] }
 
 /** Redacted layered view of one settings namespace (settings describe). */
@@ -86,6 +86,9 @@ interface ThrottleClientContext {
         expectedRevision: number | undefined,
       ): Promise<RemoteCall<SettingsNamespaceView>>
     }
+    llm: {
+      listProviders(): Promise<RemoteCall<readonly { readonly id: string }[]>>
+    }
     $on(name: string, listener: () => void): () => void
   }
 }
@@ -116,6 +119,13 @@ const dictionaries: Readonly<Record<string, Readonly<Record<string, string>>>> =
     policyQueue: 'Wait (FIFO)',
     policyFallbackSame: 'Switch to another provider with the same model',
     policyFallbackAny: 'Switch to another provider (any model)',
+    defaultPolicyLabel: 'Default when other providers are at the limit',
+    fallbackOrderLabel: 'Fallback order',
+    fallbackOrderHint: 'Order of providers to try when this one is at the limit',
+    moveUpLabel: 'Move up',
+    moveDownLabel: 'Move down',
+    removeLabel: 'Remove',
+    addFallbackLabel: 'Add provider',
     customChip: 'Custom',
     decreaseLabel: 'Decrease concurrent connections',
     increaseLabel: 'Increase concurrent connections',
@@ -131,6 +141,13 @@ const dictionaries: Readonly<Record<string, Readonly<Record<string, string>>>> =
     policyQueue: 'รอคิว (FIFO)',
     policyFallbackSame: 'สลับไปผู้ให้บริการอื่นที่มีโมเดลเดียวกัน',
     policyFallbackAny: 'สลับไปผู้ให้บริการอื่น (โมเดลใดก็ได้)',
+    defaultPolicyLabel: 'ค่าเริ่มต้นเมื่อผู้ให้บริการอื่นถึงขีดจำกัด',
+    fallbackOrderLabel: 'ลำดับการสำรอง',
+    fallbackOrderHint: 'ลำดับของผู้ให้บริการที่จะลองเมื่อรายนี้ถึงขีดจำกัด',
+    moveUpLabel: 'เลื่อนขึ้น',
+    moveDownLabel: 'เลื่อนลง',
+    removeLabel: 'ลบ',
+    addFallbackLabel: 'เพิ่มผู้ให้บริการ',
     customChip: 'กำหนดเอง',
     decreaseLabel: 'ลดการเชื่อมต่อพร้อมกัน',
     increaseLabel: 'เพิ่มการเชื่อมต่อพร้อมกัน',
@@ -146,6 +163,8 @@ interface ThrottleSnapshot {
   readonly status: 'loading' | 'ready' | 'unsupported'
   readonly view: SettingsNamespaceView | undefined
   readonly message: string | undefined
+  /** Provider route ids in registration order; undefined until loaded. */
+  readonly providers: readonly string[] | undefined
 }
 
 function createThrottleStore(ctx: ThrottleClientContext): {
@@ -153,19 +172,24 @@ function createThrottleStore(ctx: ThrottleClientContext): {
   readonly getSnapshot: () => ThrottleSnapshot
   readonly write: (provider: string, value: number) => Promise<string | undefined>
   readonly writePolicy: (provider: string, policy: string, defaultPolicy: string) => Promise<string | undefined>
+  readonly writeDefaultPolicy: (policy: string) => Promise<string | undefined>
+  readonly writeFallbackOrder: (provider: string, order: readonly string[]) => Promise<string | undefined>
+  readonly clearFallbackOrder: (provider: string) => Promise<string | undefined>
 } {
-  let snapshot: ThrottleSnapshot = { status: 'loading', view: undefined, message: undefined }
+  let snapshot: ThrottleSnapshot = {
+    status: 'loading', view: undefined, message: undefined, providers: undefined,
+  }
   const listeners = new Set<() => void>()
   const emit = (): void => {
     for (const listener of [...listeners]) listener()
   }
-  const set = (next: ThrottleSnapshot): void => {
-    snapshot = next
+  const set = (patch: Partial<ThrottleSnapshot>): void => {
+    snapshot = { ...snapshot, ...patch }
     emit()
   }
 
   const fetch = async (): Promise<void> => {
-    let next: ThrottleSnapshot
+    let next: Partial<ThrottleSnapshot>
     try {
       const response = await ctx.remote.settings.describe()
       if (!response.ok) {
@@ -182,43 +206,75 @@ function createThrottleStore(ctx: ThrottleClientContext): {
     set(next)
   }
 
+  const loadProviders = async (): Promise<void> => {
+    try {
+      const response = await ctx.remote.llm.listProviders()
+      set({ providers: response.ok ? response.value.map((provider) => provider.id) : undefined })
+    } catch {
+      set({ providers: undefined })
+    }
+  }
+
   // Fresh facts on every settings invalidation, but only while a card is on
   // screen; the Models page publishes `settings/document-updated` on the
-  // same remote event bus.
+  // same remote event bus. Provider routes refresh on adapter changes.
   ctx.effect(() => {
-    const off = ctx.remote.$on('settings/document-updated', () => { if (listeners.size > 0) void fetch() })
-    return off
+    const offDocument = ctx.remote.$on('settings/document-updated', () => {
+      if (listeners.size > 0) void fetch()
+    })
+    const offAdapters = ctx.remote.$on('llm/adapters-updated', () => {
+      if (listeners.size > 0) void loadProviders()
+    })
+    return () => {
+      offDocument()
+      offAdapters()
+    }
   }, 'provider-throttle: settings mirror')
+
+  const mutate = async (ops: readonly SettingsPathOp[]): Promise<string | undefined> => {
+    const view = snapshot.view
+    if (view === undefined) return 'provider-throttle settings row is not available'
+    const response = await ctx.remote.settings.mutate(THROTTLE_ROW, ops, view.revision)
+    await fetch() // a conflict or restart moved the revision; re-sync
+    return response.ok ? undefined : response.error.message
+  }
 
   return {
     subscribe(listener: () => void): () => void {
       const first = listeners.size === 0
       listeners.add(listener)
-      if (first && snapshot.status === 'loading') void fetch()
+      if (first) {
+        if (snapshot.status === 'loading') void fetch()
+        if (snapshot.providers === undefined) void loadProviders()
+      }
       return () => { listeners.delete(listener) }
     },
     getSnapshot(): ThrottleSnapshot {
       return snapshot
     },
     async write(provider, value) {
-      const view = snapshot.view
-      if (view === undefined) return 'provider-throttle settings row is not available'
       const ops: readonly SettingsPathOp[] = value > 0
         ? [{ op: 'set', path: ['limits', provider], value }]
         : [{ op: 'unset', path: ['limits', provider] }]
-      const response = await ctx.remote.settings.mutate(THROTTLE_ROW, ops, view.revision)
-      await fetch() // a conflict or restart moved the revision; re-sync
-      return response.ok ? undefined : response.error.message
+      return mutate(ops)
     },
     async writePolicy(provider, policy, defaultPolicy) {
-      const view = snapshot.view
-      if (view === undefined) return 'provider-throttle settings row is not available'
       const ops: readonly SettingsPathOp[] = policy === defaultPolicy
         ? [{ op: 'unset', path: ['policies', provider] }]
         : [{ op: 'set', path: ['policies', provider], value: policy }]
-      const response = await ctx.remote.settings.mutate(THROTTLE_ROW, ops, view.revision)
-      await fetch()
-      return response.ok ? undefined : response.error.message
+      return mutate(ops)
+    },
+    async writeDefaultPolicy(policy) {
+      const ops: readonly SettingsPathOp[] = policy === 'queue'
+        ? [{ op: 'unset', path: ['defaultPolicy'] }]
+        : [{ op: 'set', path: ['defaultPolicy'], value: policy }]
+      return mutate(ops)
+    },
+    async writeFallbackOrder(provider, order) {
+      return mutate([{ op: 'set', path: ['fallbackOrder', provider], value: [...order] }])
+    },
+    async clearFallbackOrder(provider) {
+      return mutate([{ op: 'unset', path: ['fallbackOrder', provider] }])
     },
   }
 }
@@ -292,7 +348,8 @@ moduleLoader.__ModuleLoader__?.load({
 
       const snapshot = React.useSyncExternalStore(
         store?.subscribe ?? (() => () => {}),
-        store?.getSnapshot ?? (() => ({ status: 'loading' as const, view: undefined, message: undefined })),
+        store?.getSnapshot ??
+          (() => ({ status: 'loading' as const, view: undefined, message: undefined, providers: undefined })),
       )
       const view = snapshot.view
       const composedAll = (view?.value ?? {}) as {
@@ -300,13 +357,21 @@ moduleLoader.__ModuleLoader__?.load({
         defaultLimit?: number
         policies?: Record<string, string>
         defaultPolicy?: string
+        fallbackOrder?: Record<string, readonly string[]>
       }
-      const storedAll = (view?.user ?? {}) as { limits?: Record<string, number>; policies?: Record<string, string> }
+      const storedAll = (view?.user ?? {}) as {
+        limits?: Record<string, number>
+        policies?: Record<string, string>
+        fallbackOrder?: Record<string, readonly string[]>
+      }
       const defaultLimit = typeof composedAll.defaultLimit === 'number' ? composedAll.defaultLimit : 0
       const explicit = storedAll.limits?.[routeId] ?? composedAll.limits?.[routeId]
       const effective = typeof explicit === 'number' ? explicit : defaultLimit
       const defaultPolicy = composedAll.defaultPolicy ?? 'queue'
       const policy = storedAll.policies?.[routeId] ?? composedAll.policies?.[routeId] ?? defaultPolicy
+      const explicitOrder = storedAll.fallbackOrder?.[routeId] ?? composedAll.fallbackOrder?.[routeId]
+      const providers = snapshot.providers ?? []
+      const effectiveOrder = explicitOrder ?? providers.filter((id) => id !== routeId)
 
       const [draft, setDraft] = React.useState<string | undefined>(undefined)
       const [saving, setSaving] = React.useState(false)
@@ -350,6 +415,44 @@ moduleLoader.__ModuleLoader__?.load({
         if (message !== undefined) setError(t?.('saveFailed', { message }))
       }
 
+      const commitOrder = async (next: readonly string[]): Promise<void> => {
+        if (saving) return
+        setSaving(true)
+        setError(undefined)
+        const message = await store?.writeFallbackOrder(routeId, next)
+        setSaving(false)
+        if (message !== undefined) setError(t?.('saveFailed', { message }))
+      }
+
+      const moveOrder = (index: number, delta: number): void => {
+        const next = [...effectiveOrder]
+        const targetIndex = index + delta
+        if (targetIndex < 0 || targetIndex >= next.length) return
+        const moved = next[index]
+        if (moved === undefined) return
+        next[index] = next[targetIndex] ?? moved
+        next[targetIndex] = moved
+        void commitOrder(next)
+      }
+
+      const removeOrder = (index: number): void => {
+        void commitOrder(effectiveOrder.filter((_, i) => i !== index))
+      }
+
+      const addOrder = (id: string): void => {
+        if (id === '' || effectiveOrder.includes(id)) return
+        void commitOrder([...effectiveOrder, id])
+      }
+
+      const resetOrder = async (): Promise<void> => {
+        if (saving) return
+        setSaving(true)
+        setError(undefined)
+        const message = await store?.clearFallbackOrder(routeId)
+        setSaving(false)
+        if (message !== undefined) setError(t?.('saveFailed', { message }))
+      }
+
       const step = async (delta: number): Promise<void> => {
         if (saving) return
         const base = draft !== undefined ? Number(draft) : effective
@@ -364,6 +467,7 @@ moduleLoader.__ModuleLoader__?.load({
       if (!open || snapshot.status !== 'ready' || view === undefined || store === undefined || t === undefined) {
         return h('div', { ref: rootRef, style: hiddenStyle })
       }
+      const tr = t
 
       const inputId = `throttle-${routeId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
       const policyId = `throttle-policy-${routeId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
@@ -460,9 +564,133 @@ moduleLoader.__ModuleLoader__?.load({
             h('option', { value: 'fallback-any' }, t('policyFallbackAny')),
           ),
         ),
+        h(
+          'div',
+          { className: 'dshpt-fallback' },
+          h(
+            'div',
+            { className: 'dshpt-fallbackHead' },
+            h('span', { className: 'dshpt-policyLabel' }, t('fallbackOrderLabel')),
+            explicitOrder !== undefined
+              ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshpt-reset',
+                  disabled,
+                  onClick: () => { void resetOrder() },
+                },
+                t('resetLabel'),
+              )
+              : null,
+          ),
+          effectiveOrder.length === 0
+            ? h('p', { className: 'dshpt-hint' }, t('fallbackOrderHint'))
+            : effectiveOrder.map((candidate, index) => h(
+              'div',
+              { key: candidate, className: 'dshpt-fallbackRow' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshpt-step',
+                  disabled: disabled || index === 0,
+                  'aria-label': tr('moveUpLabel'),
+                  onClick: () => { moveOrder(index, -1) },
+                },
+                '\u2191',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshpt-step',
+                  disabled: disabled || index === effectiveOrder.length - 1,
+                  'aria-label': tr('moveDownLabel'),
+                  onClick: () => { moveOrder(index, 1) },
+                },
+                '\u2193',
+              ),
+              h('span', { className: 'dshpt-fallbackId' }, candidate),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshpt-step',
+                  disabled,
+                  'aria-label': `${tr('removeLabel')} ${candidate}`,
+                  onClick: () => { removeOrder(index) },
+                },
+                '\u2715',
+              ),
+            )),
+          h(
+            'select',
+            {
+              className: 'dshpt-select',
+              disabled,
+              value: '',
+              'aria-label': t('addFallbackLabel'),
+              onChange: (event: { target: HTMLSelectElement }) => {
+                const picked = event.target.value
+                event.target.value = ''
+                if (picked !== '') addOrder(picked)
+              },
+            },
+            h('option', { value: '', disabled: true }, t('addFallbackLabel')),
+            ...providers
+              .filter((id) => id !== routeId && !effectiveOrder.includes(id))
+              .map((id) => h('option', { key: id, value: id }, id)),
+          ),
+          h('p', { className: 'dshpt-hint' }, t('fallbackOrderHint')),
+        ),
         error !== undefined
           ? h('p', { className: 'dshpt-error' }, error)
           : h('p', { className: 'dshpt-hint' }, t('unlimitedHint', { n: saving ? '\u2026' : String(defaultLimit) })),
+      )
+    }
+
+    /** Footer control for the provider-wide default saturation policy. */
+    function DefaultPolicyControl(): unknown {
+      const snapshot = React.useSyncExternalStore(
+        store?.subscribe ?? (() => () => {}),
+        store?.getSnapshot ?? (() => ({ status: 'loading' as const, view: undefined, message: undefined, providers: undefined })),
+      )
+      const [saving, setSaving] = React.useState(false)
+      const [error, setError] = React.useState<string | undefined>(undefined)
+      const st = store
+      const tr = t
+      if (snapshot.status !== 'ready' || st === undefined || tr === undefined) return null
+      const view = snapshot.view
+      const composed = (view?.value ?? {}) as { defaultPolicy?: string }
+      const stored = (view?.user ?? {}) as { defaultPolicy?: string }
+      const defaultPolicy = stored.defaultPolicy ?? composed.defaultPolicy ?? 'queue'
+      const save = async (value: string): Promise<void> => {
+        if (saving) return
+        setSaving(true)
+        setError(undefined)
+        const message = await st.writeDefaultPolicy(value)
+        setSaving(false)
+        if (message !== undefined) setError(tr?.('saveFailed', { message }))
+      }
+      return h(
+        'div',
+        { className: 'dshpt-footer' },
+        h('label', { htmlFor: 'dshpt-default-policy', className: 'dshpt-policyLabel' }, tr('defaultPolicyLabel')),
+        h(
+          'select',
+          {
+            id: 'dshpt-default-policy',
+            className: 'dshpt-select',
+            value: defaultPolicy,
+            disabled: saving,
+            onChange: (event: { target: HTMLSelectElement }) => { void save(event.target.value) },
+          },
+          h('option', { value: 'queue' }, tr('policyQueue')),
+          h('option', { value: 'fallback-same' }, tr('policyFallbackSame')),
+          h('option', { value: 'fallback-any' }, tr('policyFallbackAny')),
+        ),
+        error !== undefined ? h('p', { className: 'dshpt-error' }, error) : null,
       )
     }
 
@@ -484,10 +712,16 @@ moduleLoader.__ModuleLoader__?.load({
           locale: NS,
         }, ThrottleControl))
       }
+      ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
+        name: 'settings.models.footer',
+        id: 'provider-throttle-default-policy',
+        order: 10,
+        locale: NS,
+      }, DefaultPolicyControl))
     }
 
     return {
-      inject: ['slots', 'locale', 'remote', 'remote.settings'] as const,
+      inject: ['slots', 'locale', 'remote', 'remote.settings', 'remote.llm'] as const,
       apply: activate,
     }
   },
@@ -645,6 +879,44 @@ const CONTROL_CSS = `
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.dshpt-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 0 4px;
+}
+.dshpt-fallback {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.dshpt-fallbackHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.dshpt-fallbackRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.dshpt-fallbackRow .dshpt-step {
+  width: 24px;
+  height: 24px;
+  font-size: 13px;
+}
+.dshpt-fallbackId {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-primary);
+}
+.dshpt-fallback .dshpt-select {
+  width: max-content;
+  max-width: 260px;
 }
 .dshpt-policyLabel {
   font-size: 12px;
