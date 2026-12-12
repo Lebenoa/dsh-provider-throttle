@@ -31,16 +31,18 @@ provider routes (use these ids in limits): deepseek-official, lebenoa, basalt, f
 ```
 
 In the web UI (**Settings → Models**), every provider card gains a
-**Concurrent connections** stepper above the API key section once you
-expand it with **Edit** (`0` means unlimited; **+**/**−** commit
-immediately, typing commits on Enter or blur). The same expanded card
-holds a **When at the limit** policy select and a **Fallback order**
-editor — reorder candidates with **↑/↓**, remove with **✕**, and add
-through the dropdown; **Reset** clears a custom order back to
-registration order. The page footer carries the **Default when other
-providers are at the limit** select for providers without their own
-policy. Every control writes the same volatile config the profile patch
-holds, so it applies to the next request without a restart.
+**Provider connection throttle** accordion above the API key section once
+you expand the card with **Edit**. The accordion starts collapsed; open
+it to reach the **Concurrent connections** stepper (`0` means unlimited;
+**+**/**−** commit immediately, typing commits on Enter or blur), the
+**When at the limit** policy select, and the **Fallback order** editor —
+reorder candidates with **↑/↓**, remove with **✕**, and add through the
+dropdown; **Reset** clears a custom order back to registration order.
+The page footer carries the **Default when other providers are at the
+limit** select for providers without their own policy. Every control
+writes the same volatile config the profile patch holds, so it applies to
+the next request without a restart. When you cancel the card's edit, the
+whole accordion is removed again.
 
 ## What you can do
 

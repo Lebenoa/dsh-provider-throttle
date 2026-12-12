@@ -120,6 +120,12 @@ const dictionaries: Readonly<Record<string, Readonly<Record<string, string>>>> =
     policyFallbackSame: 'Switch to another provider with the same model',
     policyFallbackAny: 'Switch to another provider (any model)',
     defaultPolicyLabel: 'Default when other providers are at the limit',
+    defaultPolicyHint: 'Applies to providers without a policy of their own',
+    sectionTitle: 'Provider connection throttle',
+    shortQueue: 'queue',
+    shortFallback: 'fallback',
+    atOnceShort: 'at once',
+    unlimitedShort: 'unlimited',
     fallbackOrderLabel: 'Fallback order',
     fallbackOrderHint: 'Order of providers to try when this one is at the limit',
     moveUpLabel: 'Move up',
@@ -142,6 +148,12 @@ const dictionaries: Readonly<Record<string, Readonly<Record<string, string>>>> =
     policyFallbackSame: 'สลับไปผู้ให้บริการอื่นที่มีโมเดลเดียวกัน',
     policyFallbackAny: 'สลับไปผู้ให้บริการอื่น (โมเดลใดก็ได้)',
     defaultPolicyLabel: 'ค่าเริ่มต้นเมื่อผู้ให้บริการอื่นถึงขีดจำกัด',
+    defaultPolicyHint: 'ใช้กับผู้ให้บริการที่ไม่ได้ตั้งค่านโยบายของตัวเอง',
+    sectionTitle: 'การจำกัดการเชื่อมต่อของผู้ให้บริการ',
+    shortQueue: 'คิว',
+    shortFallback: 'สำรอง',
+    atOnceShort: 'พร้อมกัน',
+    unlimitedShort: 'ไม่จำกัด',
     fallbackOrderLabel: 'ลำดับการสำรอง',
     fallbackOrderHint: 'ลำดับของผู้ให้บริการที่จะลองเมื่อรายนี้ถึงขีดจำกัด',
     moveUpLabel: 'เลื่อนขึ้น',
@@ -319,11 +331,22 @@ moduleLoader.__ModuleLoader__?.load({
 
     /**
      * Whether the card this control sits in is expanded: the open editor
-     * mounts real form fields (the API key input, model rows), which a
-     * collapsed card never contains. Excludes this plugin's own input.
+     * shows real form fields (the API key input, model rows) or an explicit
+     * Cancel action, while a collapsed card has neither. Fields are judged
+     * by visibility, so an editor the host hides instead of unmounting
+     * still reads as collapsed, and this plugin's own inputs are excluded.
      */
-    function cardIsOpen(card: Element): boolean {
-      return card.querySelector('input:not([id^="throttle-"]), select, textarea') !== null
+    function cardIsOpen(card: Element | null): boolean {
+      if (card === null) return false
+      const visible = (el: Element): boolean => {
+        const rect = el.getClientRects()
+        return rect.length > 0 && rect[0]!.width > 0 && rect[0]!.height > 0
+      }
+      const editField = [...card.querySelectorAll('input, select, textarea')]
+        .some((el) => !el.closest('.dshpt-acc') && visible(el))
+      if (editField) return true
+      return [...card.querySelectorAll('button')]
+        .some((button) => visible(button) && (button.innerText || '').trim() === 'Cancel')
     }
 
     function ThrottleControl(props: ThrottleControlProps): unknown {
@@ -333,18 +356,43 @@ moduleLoader.__ModuleLoader__?.load({
 
       const rootRef = React.useRef<unknown>(null)
       const [open, setOpen] = React.useState(false)
+      // The plugin section inside an expanded card is an accordion that
+      // starts collapsed on every Edit.
+      const [sectionOpen, setSectionOpen] = React.useState(false)
 
       // Observe the owning card for the expanded editor's form fields.
+      // The card node can be replaced wholesale while the editor toggle runs
+      // (React remounts the row), so every check re-derives the current
+      // `li` and re-targets the observer; a slow interval backs up the
+      // observer so a missed mutation can never strand the section open.
       React.useEffect(() => {
-        const root = rootRef.current as HTMLElement | null | undefined
-        const card = root?.closest?.('li') ?? null
-        if (card === null) return undefined
-        const refresh = (): void => { setOpen(cardIsOpen(card)) }
+        let card: Element | null = null
+        let observer: MutationObserver | undefined
+        const refresh = (): void => {
+          const root = rootRef.current as HTMLElement | null | undefined
+          const next = root?.closest?.('li') ?? null
+          if (next !== card) {
+            observer?.disconnect()
+            card = next
+            if (card !== null) {
+              observer = new MutationObserver(refresh)
+              observer.observe(card, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })
+            }
+          }
+          setOpen(cardIsOpen(card))
+        }
+        const timer = window.setInterval(refresh, 1000)
         refresh()
-        const observer = new MutationObserver(refresh)
-        observer.observe(card, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] })
-        return () => { observer.disconnect() }
+        return () => {
+          observer?.disconnect()
+          window.clearInterval(timer)
+        }
       }, [])
+
+      // Collapse the accordion again each time the card is opened afresh.
+      React.useEffect(() => {
+        if (open) setSectionOpen(false)
+      }, [open])
 
       const snapshot = React.useSyncExternalStore(
         store?.subscribe ?? (() => () => {}),
@@ -469,13 +517,42 @@ moduleLoader.__ModuleLoader__?.load({
       }
       const tr = t
 
-      const inputId = `throttle-${routeId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
-      const policyId = `throttle-policy-${routeId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
       const disabled = saving
+
+      const sanitized = routeId.replace(/[^a-zA-Z0-9_-]/g, '-')
+      const inputId = `throttle-${sanitized}`
+      const policyId = `throttle-policy-${sanitized}`
+      const accId = `throttle-acc-${sanitized}`
+      const policySummary = policy === 'fallback-same' || policy === 'fallback-any'
+        ? t('shortFallback')
+        : t('shortQueue')
+      const limitSummary = effective === 0
+        ? t('unlimitedShort')
+        : `${effective} ${t('atOnceShort')}`
 
       return h(
         'div',
-        { ref: rootRef, className: 'dshpt-field', 'data-disabled': disabled ? 'true' : 'false' },
+        { ref: rootRef, className: 'dshpt-acc' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dshpt-accHead',
+            'aria-expanded': sectionOpen ? 'true' : 'false',
+            'aria-controls': accId,
+            onClick: () => { setSectionOpen(!sectionOpen) },
+          },
+          h('span', { className: 'dshpt-accTitle' }, t('sectionTitle')),
+          h('span', { className: 'dshpt-accSummary' }, `${providerName} · ${limitSummary} · ${policySummary}`),
+          h('span', { className: 'dshpt-accChevron' }, sectionOpen ? '\u25BC' : '\u25B6'),
+        ),
+        sectionOpen
+          ? h(
+            'div',
+            { id: accId, className: 'dshpt-accBody' },
+            h(
+              'div',
+              { className: 'dshpt-field', 'data-disabled': disabled ? 'true' : 'false' },
         h(
           'div',
           { className: 'dshpt-labelRow' },
@@ -589,64 +666,78 @@ moduleLoader.__ModuleLoader__?.load({
             : effectiveOrder.map((candidate, index) => h(
               'div',
               { key: candidate, className: 'dshpt-fallbackRow' },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshpt-step',
-                  disabled: disabled || index === 0,
-                  'aria-label': tr('moveUpLabel'),
-                  onClick: () => { moveOrder(index, -1) },
-                },
-                '\u2191',
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshpt-step',
-                  disabled: disabled || index === effectiveOrder.length - 1,
-                  'aria-label': tr('moveDownLabel'),
-                  onClick: () => { moveOrder(index, 1) },
-                },
-                '\u2193',
-              ),
+              h('span', { className: 'dshpt-fallbackIndex' }, String(index + 1)),
               h('span', { className: 'dshpt-fallbackId' }, candidate),
               h(
-                'button',
-                {
-                  type: 'button',
-                  className: 'dshpt-step',
-                  disabled,
-                  'aria-label': `${tr('removeLabel')} ${candidate}`,
-                  onClick: () => { removeOrder(index) },
-                },
-                '\u2715',
+                'span',
+                { className: 'dshpt-fallbackActions' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshpt-step',
+                    disabled: disabled || index === 0,
+                    'aria-label': tr('moveUpLabel'),
+                    onClick: () => { moveOrder(index, -1) },
+                  },
+                  '\u2191',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshpt-step',
+                    disabled: disabled || index === effectiveOrder.length - 1,
+                    'aria-label': tr('moveDownLabel'),
+                    onClick: () => { moveOrder(index, 1) },
+                  },
+                  '\u2193',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshpt-step dshpt-fallbackRemove',
+                    disabled,
+                    'aria-label': `${tr('removeLabel')} ${candidate}`,
+                    onClick: () => { removeOrder(index) },
+                  },
+                  '\u2715',
+                ),
               ),
             )),
           h(
-            'select',
-            {
-              className: 'dshpt-select',
-              disabled,
-              value: '',
-              'aria-label': t('addFallbackLabel'),
-              onChange: (event: { target: HTMLSelectElement }) => {
-                const picked = event.target.value
-                event.target.value = ''
-                if (picked !== '') addOrder(picked)
+            'div',
+            { className: 'dshpt-addWrap' },
+            h('span', { className: 'dshpt-addPlus' }, '+'),
+            h(
+              'select',
+              {
+                id: `throttle-add-${sanitized}`,
+                className: 'dshpt-select',
+                disabled,
+                value: '',
+                'aria-label': t('addFallbackLabel'),
+                onChange: (event: { target: HTMLSelectElement }) => {
+                  const picked = event.target.value
+                  event.target.value = ''
+                  if (picked !== '') addOrder(picked)
+                },
               },
-            },
-            h('option', { value: '', disabled: true }, t('addFallbackLabel')),
-            ...providers
-              .filter((id) => id !== routeId && !effectiveOrder.includes(id))
-              .map((id) => h('option', { key: id, value: id }, id)),
+              h('option', { value: '', disabled: true }, t('addFallbackLabel')),
+              ...providers
+                .filter((id) => id !== routeId && !effectiveOrder.includes(id))
+                .map((id) => h('option', { key: id, value: id }, id)),
+            ),
           ),
           h('p', { className: 'dshpt-hint' }, t('fallbackOrderHint')),
         ),
         error !== undefined
           ? h('p', { className: 'dshpt-error' }, error)
           : h('p', { className: 'dshpt-hint' }, t('unlimitedHint', { n: saving ? '\u2026' : String(defaultLimit) })),
+            ),
+          )
+          : null,
       )
     }
 
@@ -676,21 +767,27 @@ moduleLoader.__ModuleLoader__?.load({
       return h(
         'div',
         { className: 'dshpt-footer' },
-        h('label', { htmlFor: 'dshpt-default-policy', className: 'dshpt-policyLabel' }, tr('defaultPolicyLabel')),
         h(
-          'select',
-          {
-            id: 'dshpt-default-policy',
-            className: 'dshpt-select',
-            value: defaultPolicy,
-            disabled: saving,
-            onChange: (event: { target: HTMLSelectElement }) => { void save(event.target.value) },
-          },
-          h('option', { value: 'queue' }, tr('policyQueue')),
-          h('option', { value: 'fallback-same' }, tr('policyFallbackSame')),
-          h('option', { value: 'fallback-any' }, tr('policyFallbackAny')),
+          'div',
+          { className: 'dshpt-footerRow' },
+          h('label', { htmlFor: 'dshpt-default-policy', className: 'dshpt-policyLabel' }, tr('defaultPolicyLabel')),
+          h(
+            'select',
+            {
+              id: 'dshpt-default-policy',
+              className: 'dshpt-select',
+              value: defaultPolicy,
+              disabled: saving,
+              onChange: (event: { target: HTMLSelectElement }) => { void save(event.target.value) },
+            },
+            h('option', { value: 'queue' }, tr('policyQueue')),
+            h('option', { value: 'fallback-same' }, tr('policyFallbackSame')),
+            h('option', { value: 'fallback-any' }, tr('policyFallbackAny')),
+          ),
         ),
-        error !== undefined ? h('p', { className: 'dshpt-error' }, error) : null,
+        error !== undefined
+          ? h('p', { className: 'dshpt-error' }, error)
+          : h('p', { className: 'dshpt-hint' }, tr('defaultPolicyHint')),
       )
     }
 
@@ -737,6 +834,63 @@ const hiddenStyle: Style = { display: 'none' }
  * text action, focus ring) mirrors the Models page's own controls.
  */
 const CONTROL_CSS = `
+.dshpt-acc {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+.dshpt-accHead {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 4px;
+  border: none;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  font: inherit;
+  color: var(--dsw-alias-label-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+@media (hover: hover) {
+  .dshpt-accHead:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+.dshpt-accTitle {
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 600;
+}
+.dshpt-accSummary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+}
+.dshpt-accChevron {
+  flex: none;
+  width: 16px;
+  font-size: 11px;
+  line-height: 16px;
+  text-align: center;
+  color: var(--dsw-alias-label-secondary);
+}
+.dshpt-accBody {
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+  margin-top: 2px;
+  padding: 10px 4px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
 .dshpt-field {
   display: flex;
   flex-direction: column;
@@ -882,10 +1036,18 @@ const CONTROL_CSS = `
 }
 .dshpt-footer {
   display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px 0 4px;
+  margin-top: 8px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2);
+}
+.dshpt-footerRow {
+  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-wrap: wrap;
-  padding: 2px 0 4px;
 }
 .dshpt-fallback {
   display: flex;
@@ -901,18 +1063,63 @@ const CONTROL_CSS = `
 .dshpt-fallbackRow {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: var(--dsw-radius-sm);
+  transition: background-color 120ms ease;
 }
-.dshpt-fallbackRow .dshpt-step {
-  width: 24px;
-  height: 24px;
-  font-size: 13px;
+@media (hover: hover) {
+  .dshpt-fallbackRow:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+.dshpt-fallbackIndex {
+  width: 18px;
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary);
+  text-align: right;
 }
 .dshpt-fallbackId {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
   line-height: 18px;
   color: var(--dsw-alias-label-primary);
+}
+.dshpt-fallbackActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  flex: none;
+}
+.dshpt-fallbackRow .dshpt-step {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--dsw-radius-sm);
+  font-size: 13px;
+}
+.dshpt-fallbackRemove:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-danger);
+  color: var(--dsw-alias-state-error-primary);
+}
+.dshpt-addWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.dshpt-addPlus {
+  width: 18px;
+  flex: none;
+  font-size: 14px;
+  line-height: 20px;
+  text-align: center;
+  color: var(--dsw-alias-label-tertiary);
 }
 .dshpt-fallback .dshpt-select {
   width: max-content;
