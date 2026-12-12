@@ -1,96 +1,86 @@
 # Provider connection throttle
 
-A DSH host plugin that lets you choose how many concurrent connections
-(model streams) each LLM provider may have in flight. Different providers
-allow different concurrency, so the limit is configurable per provider.
+Per-provider concurrent connection limits for LLM model streams in the Enoa Harness (DSH).
 
-## How it works
+[![TypeScript](https://img.shields.io/badge/lang-TypeScript-3178c6)](https://www.typescriptlang.org/)
 
-Every model call — agent steps, session-title generation, compaction
-summaries — streams through `ctx.llm.stream()`, which dispatches the
-`llm/stream` waterfall event. This plugin wraps that waterfall with a
-per-provider semaphore:
+Install the bundle through the Harness: **Plugins → Add plugin** and choose this directory
+(`dsh-provider-throttle`), or install it with `install_bundle` targeting the absolute package
+directory.
 
-- a stream that fits under its provider's limit opens immediately;
-- a stream beyond the limit waits in a FIFO queue until an earlier stream
-  on the **same provider** ends;
-- a wait observes the request's `AbortSignal`: cancelling it removes the
-  wait instead of stalling the queue.
+## Quick start
 
-`0` (as a provider limit or as `defaultLimit`) leaves a provider unlimited —
-the plugin does not change behavior for providers you did not configure.
-
-## Configuration
-
-Edit the `provider-throttle` plugin row in the profile's
-`cordis.patch.yml` (or via the Settings UI):
+Give one provider a cap in your profile's `cordis.patch.yml` (`provider-throttle` row), or set it
+from the UI — the two are the same config:
 
 ```yaml
 - id: provider-throttle
   name: '@local/dsh-provider-throttle'
   config:
-    defaultLimit: 0      # applied to providers without an explicit limit; 0 = unlimited
+    defaultLimit: 0          # applied to providers without an explicit limit; 0 = unlimited
     limits:
       deepseek-official: 2
       lebenoa: 1
 ```
 
-Limits are keyed by **provider route id** — the exact strings passed as
-`options.provider` to `ctx.llm.stream()`. At activation the plugin logs
-the routes currently registered, for example:
+Limit keys are the exact provider route ids passed as `options.provider` to `ctx.llm.stream()`.
+At activation the plugin logs the routes currently registered:
 
-```
+```text
 provider routes (use these ids in limits): deepseek-official, lebenoa, basalt, freeinference
 ```
 
-### Settings → Models
+In the web UI: **Settings → Models → Edit** on a provider and use the **Concurrent connections**
+stepper above the API key section. `0` means unlimited; the **+**/**−** buttons commit
+immediately, typing commits on Enter or blur.
 
-The bundle's browser half adds a **Concurrent connections** control to
-every provider card on the Models settings page. The control sits right
-above the API key section and appears when you expand a provider's card
-with **Edit** (hidden while the card is collapsed). It shows the
-provider's effective limit (its stored value, or `defaultLimit` when
-none) in a segmented **− / number / +** stepper styled after the Models
-page's own controls; **+**/**−** commit immediately, typing commits on
-Enter or blur, **0** means unlimited, and a **Custom** chip with a
-**Reset** action marks providers that have an explicit limit. Changes
-land in the profile patch through the settings Remote and apply in place
-via the volatile config fields, so the Host picks them up on the next
-request without a plugin restart.
+## What you can do
 
-## Build
+- Cap how many model streams a provider may run at once — agent steps, session titles, and
+  compaction summaries all count toward the same provider's limit.
+- Streams beyond a provider's limit wait in a FIFO queue instead of opening a new connection;
+  cancelling a waiting stream ends the wait without stalling the queue.
+- Change limits in place from the Models page: no plugin restart, the next request uses the new
+  value.
+- Leave providers unconfigured and they stay unlimited — behavior is unchanged until you opt in.
 
-The bundle ships compiled output in `lib/`, built from TypeScript in
-`src/` (the Host half `lib/index.js` plus the browser half
-`lib/client.js`). It is a personal local bundle, so compilation resolves
-the DSH type packages through the absolute `paths` in `tsconfig.json`
-(pointing at the enoa source checkout used to build it). To rebuild:
+## Configuration
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `limits` | `{ [route id]: number }` | `{}` | Max concurrent model streams per provider; `0`/absent = unlimited for that provider |
+| `defaultLimit` | `number` | `0` | Applied to providers with no `limits` entry; `0` = unlimited |
+
+Both fields are volatile, so edits apply to the running plugin immediately and persist to the
+profile patch. There is no other public surface: the host half wraps only the `llm/stream`
+waterfall, and the browser half renders only the Models-page control.
+
+## Compatibility
+
+- Enoa Harness (DSH) `0.2.3-alpha.4` or newer (`engines.dsh`).
+- The Models-page control needs the web profile; the host-side limiting works in any profile that
+  streams through `ctx.llm`.
+
+## Limitations
+
+- Limits cover LLM model streams only (`llm/stream`); MCP and subprocess connections are not
+  throttled.
+- The UI control appears inside a provider card only when you expand it with **Edit** (the Models
+  page does not expose its expanded state to plugins).
+- This is a personal bundle: the build commands below point at the enoa source checkout that
+  `tsconfig*.json` resolves its type packages from.
+
+## Development
+
+Build both halves (compiled output lives in `lib/`):
 
 ```sh
-/home/lebenoa/Projects/enoa-harness/node_modules/.bin/tsc -p tsconfig.json
-/home/lebenoa/Projects/enoa-harness/node_modules/.bin/tsc -p tsconfig.client.json
+# from the enoa source checkout named by tsconfig paths
+/home/lebenoa/Projects/enoa-harness/node_modules/.bin/tsc -p tsconfig.json         # host half → lib/index.js
+/home/lebenoa/Projects/enoa-harness/node_modules/.bin/tsc -p tsconfig.client.json  # browser half → lib/client.js
 ```
 
-After rebuilding, recompose the profile (Plugins → toggle the row, or
-`set_plugin` enabled) so the loader picks up the new `lib/index.js`.
-
-## Test
-
-`test/throttle.test.mjs` drives the **compiled** bundle against a mock
-`llm/stream` waterfall and asserts the semantics:
-
-- a provider capped at 1 serializes streams — the second starts only when
-  the first ends;
-- unlimited providers pass through with no queueing;
-- cancelling a waiting stream rejects promptly and does not stall the
-  queue;
-- queued streams drain in FIFO order;
-- limits apply per provider route, not globally.
-
-The test imports only `lib/index.js` plus its runtime dependency
-`@deepseek-ai/schemastery`, which resolves from the enoa install. Running
-it therefore stages a copy inside the source checkout used to build the
-bundle:
+Test the compiled host half (staged inside the enoa checkout so `@deepseek-ai/*` imports resolve):
 
 ```sh
 cp -r lib test /home/lebenoa/Projects/enoa-harness/apps/cli/.throttle-stage/
@@ -98,18 +88,9 @@ node /home/lebenoa/Projects/enoa-harness/apps/cli/.throttle-stage/test/throttle.
 rm -rf /home/lebenoa/Projects/enoa-harness/apps/cli/.throttle-stage
 ```
 
-## Install
+After rebuilding, recompose the profile (Plugins → toggle the row, or `set_plugin`) so the loader
+picks up the new `lib/`.
 
-In the Harness GUI: **Plugins** → **Add plugin** and choose this
-directory, or install it with `install_bundle` targeting the absolute
-package directory.
+## License
 
-## Files
-
-- `src/index.ts` — Host half source; exports `apply`, `inject`, and `Config`.
-- `src/client.ts` — browser half source (module-loader script); registers the
-  Models-page control through the `settings.models.provider-card` seat.
-- `lib/` — compiled output (what the loader runs).
-- `cordis.patch.yml` — inserts the `provider-throttle` plugin row.
-- `locale/en.json`, `locale/th.json` — display metadata.
-- `icon.svg` — plugin icon.
+Private bundle (`private: true`, `@local` scope) — not published; no license granted.
