@@ -50,10 +50,29 @@ immediately, typing commits on Enter or blur.
 |---|---|---|---|
 | `limits` | `{ [route id]: number }` | `{}` | Max concurrent model streams per provider; `0`/absent = unlimited for that provider |
 | `defaultLimit` | `number` | `0` | Applied to providers with no `limits` entry; `0` = unlimited |
+| `defaultPolicy` | `'queue' \| 'fallback-same' \| 'fallback-any'` | `'queue'` | Saturation policy for providers without a `policies` entry |
+| `policies` | `{ [route id]: policy }` | `{}` | Per-provider saturation policy; absent entries use `defaultPolicy` |
+| `fallbackOrder` | `{ [route id]: string[] }` | `{}` | Fallback candidates in order of preference; unlisted providers fall back in `ctx.llm.listProviders()` order |
 
-Both fields are volatile, so edits apply to the running plugin immediately and persist to the
+All fields are volatile, so edits apply to the running plugin immediately and persist to the
 profile patch. There is no other public surface: the host half wraps only the `llm/stream`
 waterfall, and the browser half renders only the Models-page control.
+
+### Saturation policies
+
+When a provider is at its `limits` cap, the next stream either waits or moves:
+
+- `queue` — wait FIFO until an earlier stream on the same provider ends (the default).
+- `fallback-same` — instead of waiting, start the request on the first other provider whose
+  catalog contains the same model id (`ctx.llm.listModels()`).
+- `fallback-any` — instead of waiting, start the request on the first other provider, whatever
+  models it catalogs.
+
+A fallback stream goes through this plugin's own throttle, so the target provider applies its
+own limit and policy. Fallback starts with `fallbackOrder[provider]` when set, else registration
+order; providers already tried for the same request are skipped, so a → b → a chains terminate
+and the request finally queues on the provider it reached. Fallback candidates only matter when
+the provider has a limit — without one nothing ever saturates.
 
 ## Compatibility
 
@@ -65,6 +84,10 @@ waterfall, and the browser half renders only the Models-page control.
 
 - Limits cover LLM model streams only (`llm/stream`); MCP and subprocess connections are not
   throttled.
+- A fallback stream is logged under the provider the agent requested — the session log does not
+  record that the wire call went to the fallback provider.
+- `fallback-same` matches the exact model id as listed by the target's catalog; a provider
+  without a catalog is never a `fallback-same` candidate.
 - The UI control appears inside a provider card only when you expand it with **Edit** (the Models
   page does not expose its expanded state to plugins).
 - This is a personal bundle: the build commands below point at the enoa source checkout that

@@ -46,7 +46,7 @@ type RemoteCall<T> =
 
 /** One path-addressed edit against a settings namespace's user section. */
 type SettingsPathOp =
-  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: number }
+  | { readonly op: 'set'; readonly path: readonly string[]; readonly value: number | string }
   | { readonly op: 'unset'; readonly path: readonly string[] }
 
 /** Redacted layered view of one settings namespace (settings describe). */
@@ -112,6 +112,10 @@ const dictionaries: Readonly<Record<string, Readonly<Record<string, string>>>> =
   en: {
     limitLabel: 'Concurrent connections',
     unlimitedHint: '0 = unlimited (default {n})',
+    policyLabel: 'When at the limit',
+    policyQueue: 'Wait (FIFO)',
+    policyFallbackSame: 'Switch to another provider with the same model',
+    policyFallbackAny: 'Switch to another provider (any model)',
     customChip: 'Custom',
     decreaseLabel: 'Decrease concurrent connections',
     increaseLabel: 'Increase concurrent connections',
@@ -123,6 +127,10 @@ const dictionaries: Readonly<Record<string, Readonly<Record<string, string>>>> =
   th: {
     limitLabel: 'การเชื่อมต่อพร้อมกัน',
     unlimitedHint: '0 = ไม่จำกัด (ค่าเริ่มต้น {n})',
+    policyLabel: 'เมื่อถึงขีดจำกัด',
+    policyQueue: 'รอคิว (FIFO)',
+    policyFallbackSame: 'สลับไปผู้ให้บริการอื่นที่มีโมเดลเดียวกัน',
+    policyFallbackAny: 'สลับไปผู้ให้บริการอื่น (โมเดลใดก็ได้)',
     customChip: 'กำหนดเอง',
     decreaseLabel: 'ลดการเชื่อมต่อพร้อมกัน',
     increaseLabel: 'เพิ่มการเชื่อมต่อพร้อมกัน',
@@ -144,6 +152,7 @@ function createThrottleStore(ctx: ThrottleClientContext): {
   readonly subscribe: (listener: () => void) => () => void
   readonly getSnapshot: () => ThrottleSnapshot
   readonly write: (provider: string, value: number) => Promise<string | undefined>
+  readonly writePolicy: (provider: string, policy: string, defaultPolicy: string) => Promise<string | undefined>
 } {
   let snapshot: ThrottleSnapshot = { status: 'loading', view: undefined, message: undefined }
   const listeners = new Set<() => void>()
@@ -199,6 +208,16 @@ function createThrottleStore(ctx: ThrottleClientContext): {
         : [{ op: 'unset', path: ['limits', provider] }]
       const response = await ctx.remote.settings.mutate(THROTTLE_ROW, ops, view.revision)
       await fetch() // a conflict or restart moved the revision; re-sync
+      return response.ok ? undefined : response.error.message
+    },
+    async writePolicy(provider, policy, defaultPolicy) {
+      const view = snapshot.view
+      if (view === undefined) return 'provider-throttle settings row is not available'
+      const ops: readonly SettingsPathOp[] = policy === defaultPolicy
+        ? [{ op: 'unset', path: ['policies', provider] }]
+        : [{ op: 'set', path: ['policies', provider], value: policy }]
+      const response = await ctx.remote.settings.mutate(THROTTLE_ROW, ops, view.revision)
+      await fetch()
       return response.ok ? undefined : response.error.message
     },
   }
@@ -276,11 +295,18 @@ moduleLoader.__ModuleLoader__?.load({
         store?.getSnapshot ?? (() => ({ status: 'loading' as const, view: undefined, message: undefined })),
       )
       const view = snapshot.view
-      const composed = (view?.value ?? {}) as { limits?: Record<string, number>; defaultLimit?: number }
-      const stored = (view?.user ?? {}) as { limits?: Record<string, number> }
-      const defaultLimit = typeof composed.defaultLimit === 'number' ? composed.defaultLimit : 0
-      const explicit = stored.limits?.[routeId] ?? composed.limits?.[routeId]
+      const composedAll = (view?.value ?? {}) as {
+        limits?: Record<string, number>
+        defaultLimit?: number
+        policies?: Record<string, string>
+        defaultPolicy?: string
+      }
+      const storedAll = (view?.user ?? {}) as { limits?: Record<string, number>; policies?: Record<string, string> }
+      const defaultLimit = typeof composedAll.defaultLimit === 'number' ? composedAll.defaultLimit : 0
+      const explicit = storedAll.limits?.[routeId] ?? composedAll.limits?.[routeId]
       const effective = typeof explicit === 'number' ? explicit : defaultLimit
+      const defaultPolicy = composedAll.defaultPolicy ?? 'queue'
+      const policy = storedAll.policies?.[routeId] ?? composedAll.policies?.[routeId] ?? defaultPolicy
 
       const [draft, setDraft] = React.useState<string | undefined>(undefined)
       const [saving, setSaving] = React.useState(false)
@@ -315,6 +341,15 @@ moduleLoader.__ModuleLoader__?.load({
         if (message !== undefined) setError(t?.('saveFailed', { message }))
       }
 
+      const commitPolicy = async (value: string): Promise<void> => {
+        if (saving) return
+        setSaving(true)
+        setError(undefined)
+        const message = await store?.writePolicy(routeId, value, defaultPolicy)
+        setSaving(false)
+        if (message !== undefined) setError(t?.('saveFailed', { message }))
+      }
+
       const step = async (delta: number): Promise<void> => {
         if (saving) return
         const base = draft !== undefined ? Number(draft) : effective
@@ -331,6 +366,7 @@ moduleLoader.__ModuleLoader__?.load({
       }
 
       const inputId = `throttle-${routeId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
+      const policyId = `throttle-policy-${routeId.replace(/[^a-zA-Z0-9_-]/g, '-')}`
       const disabled = saving
 
       return h(
@@ -404,6 +440,24 @@ moduleLoader.__ModuleLoader__?.load({
               onClick: () => { void step(1) },
             },
             '+',
+          ),
+        ),
+        h(
+          'div',
+          { className: 'dshpt-policy' },
+          h('label', { htmlFor: policyId, className: 'dshpt-policyLabel' }, t('policyLabel')),
+          h(
+            'select',
+            {
+              id: policyId,
+              className: 'dshpt-select',
+              value: policy,
+              disabled,
+              onChange: (event: { target: HTMLSelectElement }) => { void commitPolicy(event.target.value) },
+            },
+            h('option', { value: 'queue' }, t('policyQueue')),
+            h('option', { value: 'fallback-same' }, t('policyFallbackSame')),
+            h('option', { value: 'fallback-any' }, t('policyFallbackAny')),
           ),
         ),
         error !== undefined
@@ -585,6 +639,36 @@ const CONTROL_CSS = `
 .dshpt-field[data-disabled='true'] .dshpt-control {
   opacity: 0.4;
   pointer-events: none;
+}
+.dshpt-policy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.dshpt-policyLabel {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-secondary);
+}
+.dshpt-select {
+  box-sizing: border-box;
+  height: 28px;
+  max-width: 300px;
+  padding: 0 8px;
+  border: 0.5px solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+  transition: border-color 120ms ease;
+}
+.dshpt-select:focus {
+  outline: none;
+  border-color: var(--dsw-alias-state-business-primary);
 }
 .dshpt-hint {
   margin: 0;
